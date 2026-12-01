@@ -729,6 +729,35 @@ class CompiledOptimizerTests(TestCase):
         self.assertIsNotNone(manager)
         self.assertEqual(manager.new_graph_id().id, 1)
 
+    @parametrize(
+        "shape", [(6,), (2, 3)], name_fn=lambda s: "vector" if len(s) == 1 else "matrix"
+    )
+    @parametrize("bf16_first", [False, True])
+    def test_adafactor_foreach_mixed_dtype_default_eps1(self, shape, bf16_first):
+        from torch._dynamo.testing import CompileCounter
+
+        dtypes = (torch.bfloat16, torch.float32)
+        if not bf16_first:
+            dtypes = dtypes[::-1]
+        eager_params = [
+            torch.full(shape, 1e-3, dtype=dtype, requires_grad=True) for dtype in dtypes
+        ]
+        compiled_params = [p.detach().clone().requires_grad_() for p in eager_params]
+        eager = torch.optim.Adafactor(eager_params, foreach=True)
+        compiled = torch.optim.Adafactor(compiled_params, foreach=True)
+        counter = CompileCounter()
+
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            compiled_step = torch.compile(compiled.step, backend=counter)
+            for grad in (1e-4, 2e-4):
+                for p in eager_params + compiled_params:
+                    p.grad = torch.full_like(p, grad)
+                eager.step()
+                compiled_step()
+
+        self.assertGreater(counter.op_count, 0)
+        self.assertEqual(eager_params, compiled_params, atol=0, rtol=0)
+
     def test_create_scheduler_does_not_mutate_kwargs(self):
         for scheduler_cls in (ChainedScheduler, SequentialLR):
             expected_kwargs = deepcopy(LR_SCHEDULER_TO_KWARGS[scheduler_cls])
